@@ -321,7 +321,8 @@ let cloudVoices = { at: 0, list: [] };
 function ttsConf() {
   const st = store.getSettings();
   return {
-    primary: st.tts_primary === 1 ? 'cloud' : st.tts_primary === 2 ? 'cpu' : TTS_PRIMARY,
+    primary: st.tts_primary === 1 ? 'cloud' : (st.tts_primary === 2 || st.tts_primary === 3) ? 'cpu' : TTS_PRIMARY,
+    noCloud: st.tts_primary === 3,   // 3=ルーター(GPU優先)だけ。Aivis Cloudへは絶対に行かない
     cpuSpeaker: st.tts_cpu_speaker || SPEAKER_ID,
     cloudModel: st.tts_cloud_model || CLOUD_MODEL,
     cloudStyle: st.tts_cloud_style >= 0 ? st.tts_cloud_style : CLOUD_STYLE,
@@ -353,8 +354,9 @@ async function ttsBuffer(text, emotion, session) {
   const cpu = [synthCpu, 'cpu'], cloud = [synthCloud, 'cloud'];
   const [first, second] = c.primary === 'cloud' ? [cloud, cpu] : [cpu, cloud];
   let r, via = first[1];
-  try { r = await first[0](c.timeoutMs); if (!r.ok) throw new Error(`status ${r.status}`); }
+  try { r = await first[0](c.noCloud ? Math.max(c.timeoutMs, 30000) : c.timeoutMs); if (!r.ok) throw new Error(`status ${r.status}`); }
   catch (e) {   // 主が遅い/落ちているときは予備へ
+    if (c.noCloud) { console.log(`[tts] ${first[1]} failed (${e.message}) / Cloud無効のため中止`); throw Object.assign(new Error(`tts ${e.message}`), { status: 502 }); }
     console.log(`[tts] ${first[1]} failed (${e.message}) -> ${second[1]}`);
     via = second[1]; r = await second[0](30000); ENG.ttsWhy = `${first[1]}が失敗(${e.message})`;
   }
@@ -426,6 +428,10 @@ async function chatFor(user, text, history, opts = {}) {
   const [turn, qvec] = await Promise.all([userTurn(user, text.slice(0, 300)), memory.embedQuery(text.slice(0, 300))]);
   const mems = memory.recall(user.id, qvec);
   if (turn.askFeeling) await Promise.race([analyzeFeelings(user, turn.raw, true), new Promise(r => setTimeout(r, 3500))]);   // 聞かれたときは、最新の本音を作ってから答える
+  if (opts.voiceOnly && store.getSettings().weather_enabled) {      // Echoには位置情報がない → 最後に保存した場所の天気を取り直す(場所は約1kmに丸めたまま)
+    const e = store.getEnv(user.id);
+    if (e && Date.now() - e.updated_at > 20 * 60 * 1000) { try { const w = await weather.fetchWeather(e.lat, e.lng); store.saveEnv(user.id, w.lat, w.lng, w); } catch (err) { console.log('[alexa] 天気の取り直しに失敗: ' + err.message); } }
+  }
   const gr = growth.view(user.id), st = gr.stage;                                   // 成長段階(卵・ひかりのたま・ちびルミ・ルミ・ほしのルミ)で、話し方とできることが変わる
   const system = growth.baseSystem(st, SYSTEM) + `\n\n話し相手のユーザー名は「${user.username}」。` + moodLib.guide(turn.raw, turn.refused, (store.loadMoodRow(user.id) || {}).impression, turn.attacked) + (store.getSettings().weather_enabled && growth.can.weather(st) ? weather.block(store.getEnv(user.id)) : '') + memory.block(mems) + (turn.askFeeling ? feelingBlock(user, turn.raw) : '') + growth.note(st, gr.kind) + (opts.voiceOnly ? '\n\n今は画面のないスマートスピーカー(Echo)越しの、声だけの会話。画面・動き・見た目には触れず、聞いてわかる短め(2〜3文)の話し言葉で返す。' : '');
   const stored = store.recentTurns(user.id, 8).flatMap(t => [{ role: 'user', text: t.user_text }, { role: 'ai', text: t.reply }]);
@@ -560,7 +566,7 @@ http.createServer(async (req, res) => {
           return send(res, 200, { voices: cloudVoices.list });
         } catch (e) { return send(res, 200, { voices: [], error: e.message }); }
       }
-      if (req.method === 'GET' && url === '/api/admin/engines') return send(res, 200, { chat: { primary: CF_ACCOUNT && CF_TOKEN ? `Cloudflare Workers AI (${CF_MODEL.split('/').pop()})` : 'Claude CLI', fallback: 'Claude CLI (' + MODEL + ')', last: ENG.chat }, tts: { primary: ttsConf().primary === 'cloud' ? 'Aivis Cloud' : 'Aivis CPU版(h-2)', fallback: ttsConf().primary === 'cloud' ? 'Aivis CPU版(h-2)' : 'Aivis Cloud', last: ENG.tts }, jev: !!JEV_KEY, research: 'Claude CLI (' + MODEL + ', Web検索のみ)', zenoh: bus.zenohEnabled() });
+      if (req.method === 'GET' && url === '/api/admin/engines') return send(res, 200, { chat: { primary: CF_ACCOUNT && CF_TOKEN ? `Cloudflare Workers AI (${CF_MODEL.split('/').pop()})` : 'Claude CLI', fallback: 'Claude CLI (' + MODEL + ')', last: ENG.chat }, tts: { primary: ttsConf().primary === 'cloud' ? 'Aivis Cloud' : 'Aivis ルーター(GPU g-1優先)', fallback: ttsConf().noCloud ? 'なし(Cloud無効)' : ttsConf().primary === 'cloud' ? 'Aivis ルーター(GPU優先)' : 'Aivis Cloud', last: ENG.tts }, jev: !!JEV_KEY, research: 'Claude CLI (' + MODEL + ', Web検索のみ)', zenoh: bus.zenohEnabled() });
       if (req.method === 'GET' && url === '/api/admin/settings') return send(res, 200, { settings: store.getSettings(), ttsDefaults: { primary: TTS_PRIMARY, cpuSpeaker: SPEAKER_ID, cloudModel: CLOUD_MODEL, cloudStyle: CLOUD_STYLE, timeoutMs: TTS_TIMEOUT_MS, cloudKey: !!AIVIS_KEY } });
       if (req.method === 'POST' && url === '/api/admin/settings') { const b = await readJson(req); console.log(`[admin] ${me.username} が設定を変更 ${JSON.stringify(b)}`); return send(res, 200, { settings: store.setSettings(b) }); }
       if (req.method === 'GET' && url === '/api/admin/users')

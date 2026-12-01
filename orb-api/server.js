@@ -219,6 +219,21 @@ function parseReply(raw) {
 // 返事の文章は Claude、動きの判断は Jev。質問は並列に評価されるので、動きが3つあっても遅くならない。
 const JEV_KEY = process.env.TYPESAFE_API_KEY || '';
 const JEV_MODEL = process.env.JEV_MODEL || 'jev-latest';
+const JEV_URL = (process.env.JEV_URL || 'https://api.typesafe.ai/v1/systemone').replace(/\/$/, '');
+// Kev(Jev互換の自前モデル。g-1のGPU)。判断エンジンは管理画面で選ぶ: 1=Jev 2=Kev 3=ハイブリッド(動きだけJev、あとはKev)。0=既定(Jevがあれば Jev)
+const KEV_URL = (process.env.KEV_URL || '').replace(/\/$/, ''), KEV_KEY = process.env.KEV_API_KEY || '', KEV_MODEL = process.env.KEV_MODEL || 'kev-latest';
+function judgeEngine() {
+  const m = store.getSettings().judge_engine;
+  let e = m === 2 ? 'kev' : m === 3 ? 'hybrid' : 'jev';
+  if ((e === 'kev' || e === 'hybrid') && !(KEV_URL && KEV_KEY)) e = 'jev';          // Kevの設定がなければJevに戻す
+  if ((e === 'jev' || e === 'hybrid') && !JEV_KEY) e = KEV_URL && KEV_KEY ? 'kev' : 'none';   // Jevのキーがなければ、使える方へ
+  return e;
+}
+async function systemOne(url, key, model, questions, text, ms) {
+  const r = await fetch(url, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify({ model, state: text, questions }), signal: AbortSignal.timeout(ms) });
+  if (!r.ok) throw new Error(`${model} ${r.status} ${(await r.text()).slice(0, 200)}`);
+  return (await r.json()).answers || {};
+}
 const ACTION_DESC = {
   raise_right: '右手をあげる(ルミ自身の右手。左右の指定がない「手をあげて」もこれ)', raise_left: '左手をあげる(ルミ自身の左手)', raise_both: '両手をあげる', wave: '手をふる', clap: '拍手する',
   spin: 'くるくる回る', jump: 'ジャンプする', close_eyes: '目を閉じる', open_eyes: '目を開ける', cry: '泣く', laugh: '笑う', angry: '怒る', shy: '照れる',
@@ -255,12 +270,22 @@ function jevQuestions() {
 let lastSpont = 0;
 const ttsCache = new Map();
 async function jevAct(text) {
-  const r = await fetch('https://api.typesafe.ai/v1/systemone', {
-    method: 'POST', headers: { authorization: `Bearer ${JEV_KEY}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ model: JEV_MODEL, state: text, questions: jevQuestions() }), signal: AbortSignal.timeout(5000),
-  });
-  if (!r.ok) throw new Error(`jev ${r.status} ${(await r.text()).slice(0, 200)}`);
-  const a = (await r.json()).answers || {};
+  const engine = judgeEngine(), Q = jevQuestions();
+  const pickQ = (ids) => Object.fromEntries(ids.map(i => [i, Q[i]]));
+  const ACT_IDS = ['act1', 'act2', 'act3'], REST_IDS = Object.keys(Q).filter(k => !ACT_IDS.includes(k));
+  const callJev = (qs) => systemOne(JEV_URL, JEV_KEY, JEV_MODEL, qs, text, 5000);
+  const callKev = (qs) => systemOne(KEV_URL, KEV_KEY, KEV_MODEL, qs, text, 6000);
+  let a;
+  let via = engine;
+  try {
+    if (engine === 'hybrid') a = Object.assign({}, ...(await Promise.all([callKev(pickQ(REST_IDS)), callJev(pickQ(ACT_IDS))])));   // 並列。動きはJev、ほかはKev
+    else if (engine === 'kev') a = await callKev(Q);
+    else a = await callJev(Q);
+  } catch (e) {
+    if (engine === 'jev' || !JEV_KEY) throw e;   // Kevが落ちたら Jev で全部やり直す
+    console.log(`[judge] ${engine} failed (${e.message}) -> jev`); via = 'jev(予備)'; a = await callJev(Q);
+  }
+  mark('judge', { via });
   const pick = (id, min) => {
     const x = a[id]; if (!x || !x.choice || x.choice === 'none') return null;
     const p = x.probabilities && typeof x.probabilities[x.choice] === 'number' ? x.probabilities[x.choice] : 1;
@@ -286,8 +311,8 @@ function userTurn(user, text) {
   if (hit && Date.now() - hit.at < 20000) return hit.promise;
   const promise = (async () => {
     let an = null, source = 'none';
-    if (JEV_KEY) {
-      try { an = await Promise.race([jevAct(text), new Promise((_, rej) => setTimeout(() => rej(new Error('jev slow')), 1800))]); source = 'jev'; }
+    if (judgeEngine() !== 'none') {
+      try { an = await Promise.race([jevAct(text), new Promise((_, rej) => setTimeout(() => rej(new Error('judge slow')), judgeEngine() === 'kev' ? 4500 : 1800))]); source = 'jev'; }
       catch (e) { console.log(`[act] failed: ${e.message}`); }
     }
     if (!an) an = { actions: [], spontaneous: false, ...moodLib.heuristic(text) };
@@ -313,7 +338,7 @@ const VOICE = {   // 感情ごとの声の調子(Aivisルーターの speed / in
 };
 
 // いま実際に使っているもの(管理画面に表示)。最後に使った方法・時間・失敗の理由を覚えておく
-const ENG = { chat: null, tts: null };
+const ENG = { chat: null, tts: null, judge: null };
 const mark = (k, v) => { ENG[k] = { ...v, at: Date.now() }; };
 
 let cloudVoices = { at: 0, list: [] };
@@ -566,8 +591,8 @@ http.createServer(async (req, res) => {
           return send(res, 200, { voices: cloudVoices.list });
         } catch (e) { return send(res, 200, { voices: [], error: e.message }); }
       }
-      if (req.method === 'GET' && url === '/api/admin/engines') return send(res, 200, { chat: { primary: CF_ACCOUNT && CF_TOKEN ? `Cloudflare Workers AI (${CF_MODEL.split('/').pop()})` : 'Claude CLI', fallback: 'Claude CLI (' + MODEL + ')', last: ENG.chat }, tts: { primary: ttsConf().primary === 'cloud' ? 'Aivis Cloud' : 'Aivis ルーター(GPU g-1優先)', fallback: ttsConf().noCloud ? 'なし(Cloud無効)' : ttsConf().primary === 'cloud' ? 'Aivis ルーター(GPU優先)' : 'Aivis Cloud', last: ENG.tts }, jev: !!JEV_KEY, research: 'Claude CLI (' + MODEL + ', Web検索のみ)', zenoh: bus.zenohEnabled() });
-      if (req.method === 'GET' && url === '/api/admin/settings') return send(res, 200, { settings: store.getSettings(), ttsDefaults: { primary: TTS_PRIMARY, cpuSpeaker: SPEAKER_ID, cloudModel: CLOUD_MODEL, cloudStyle: CLOUD_STYLE, timeoutMs: TTS_TIMEOUT_MS, cloudKey: !!AIVIS_KEY } });
+      if (req.method === 'GET' && url === '/api/admin/engines') return send(res, 200, { chat: { primary: CF_ACCOUNT && CF_TOKEN ? `Cloudflare Workers AI (${CF_MODEL.split('/').pop()})` : 'Claude CLI', fallback: 'Claude CLI (' + MODEL + ')', last: ENG.chat }, tts: { primary: ttsConf().primary === 'cloud' ? 'Aivis Cloud' : 'Aivis ルーター(GPU g-1優先)', fallback: ttsConf().noCloud ? 'なし(Cloud無効)' : ttsConf().primary === 'cloud' ? 'Aivis ルーター(GPU優先)' : 'Aivis Cloud', last: ENG.tts }, jev: !!JEV_KEY, judge: { engine: judgeEngine(), jev: !!JEV_KEY, kev: !!(KEV_URL && KEV_KEY), last: ENG.judge }, research: 'Claude CLI (' + MODEL + ', Web検索のみ)', zenoh: bus.zenohEnabled() });
+      if (req.method === 'GET' && url === '/api/admin/settings') return send(res, 200, { settings: store.getSettings(), judge: { engine: judgeEngine(), jev: !!JEV_KEY, kev: !!(KEV_URL && KEV_KEY) }, ttsDefaults: { primary: TTS_PRIMARY, cpuSpeaker: SPEAKER_ID, cloudModel: CLOUD_MODEL, cloudStyle: CLOUD_STYLE, timeoutMs: TTS_TIMEOUT_MS, cloudKey: !!AIVIS_KEY } });
       if (req.method === 'POST' && url === '/api/admin/settings') { const b = await readJson(req); console.log(`[admin] ${me.username} が設定を変更 ${JSON.stringify(b)}`); return send(res, 200, { settings: store.setSettings(b) }); }
       if (req.method === 'GET' && url === '/api/admin/users')
         return send(res, 200, { users: store.listUsers().map(u => ({ ...u, mood: moodView(u.id), turns: store.countTurns(u.id), growth: growth.view(u.id) })) });

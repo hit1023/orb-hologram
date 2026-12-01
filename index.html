@@ -141,6 +141,8 @@
       <label>成長の速さ <input id="sGrow" type="number" min="20" max="500" step="10" style="width:84px"> %(100=ふつう)</label>
       <label>怒りやすさ <input id="sGain" type="number" min="50" max="300" step="10" style="width:84px"> %(100=ふつう、大きいほど、すぐ怒る)</label>
       <label>パーティクル量 <select id="sPart"><option value="1">少</option><option value="2">ふつう</option><option value="3">多</option></select></label>
+      <label>動き・話しかけ方の判断 <select id="sJudge"><option value="0">既定(Jev)</option><option value="1">Jev(外部API)</option><option value="3">ハイブリッド(動き=Jev、ほか=Kev) ★</option><option value="2">Kev(自前GPU・全部。少し遅い)</option></select></label>
+      <div id="sJudgeHint" style="font-size:11px;color:#89a;line-height:1.5">Kev は g-1 の GPU。使えない設定のときは自動で Jev に戻ります。</div>
       <label>声(Aivis)の主 <select id="sTtsPrimary"><option value="0">既定(.env)</option><option value="3">GPU(g-1)・Cloud不使用 ★推奨</option><option value="2">GPU優先・失敗時Cloud</option><option value="1">Aivis Cloud(有料)</option></select></label>
       <label>声(GPU/ルーター経由・履歴に残る) <select id="sTtsCpu" style="max-width:15em"></select></label>
       <label>声(Aivis Cloud) <select id="sTtsCloud" style="max-width:15em"></select></label>
@@ -1732,11 +1734,12 @@ async function loadSettingsForm() {
   $('sGrow').value = st.growth_rate; $('sGain').value = st.anger_gain; $('sResearch').checked = !!st.research_enabled; $('sTopic').checked = !!st.topic_enabled; $('sFirst').value = st.topic_first_sec; $('sInt').value = st.topic_interval_sec;
   $('sWeather').checked = !!st.weather_enabled; $('sGuard').checked = !!st.guard_enabled; $('sPart').value = String(st.particle_level);
   const d = j0.ttsDefaults || {};
+  $('sJudge').value = String(st.judge_engine || 0); if (j0.judge) $('sJudgeHint').textContent = `いまの判断: ${({jev:'Jev',kev:'Kev',hybrid:'ハイブリッド',none:'なし(簡易判定)'})[j0.judge.engine] || j0.judge.engine} ／ Jev:${j0.judge.jev ? '使える' : '未設定'} ／ Kev:${j0.judge.kev ? '使える' : '未設定'}。Kevが使えないときは自動でJevに戻ります。`;
   $('sTtsPrimary').value = String(st.tts_primary || 0); fillCpuVoices(st.tts_cpu_speaker || 0, d.cpuSpeaker); fillCloudVoices(st.tts_cloud_model || '', st.tts_cloud_style >= 0 ? st.tts_cloud_style : -1, d); $('sTtsTmo').value = st.tts_timeout_ms || '';
    $('sTtsTmo').placeholder = d.timeoutMs || '';
 }
 $('sSave').onclick = async () => {
-  const body = { growth_rate: +$('sGrow').value, anger_gain: +$('sGain').value, research_enabled: $('sResearch').checked ? 1 : 0, topic_enabled: $('sTopic').checked ? 1 : 0, topic_first_sec: +$('sFirst').value, topic_interval_sec: +$('sInt').value, weather_enabled: $('sWeather').checked ? 1 : 0, guard_enabled: $('sGuard').checked ? 1 : 0, particle_level: +$('sPart').value, tts_primary: +$('sTtsPrimary').value, tts_cpu_speaker: +$('sTtsCpu').value || 0, tts_cloud_model: $('sTtsCloud').value ? $('sTtsCloud').value.split('|')[0] : '', tts_cloud_style: $('sTtsCloud').value ? +$('sTtsCloud').value.split('|')[1] : -1, tts_timeout_ms: +$('sTtsTmo').value || 0 };
+  const body = { growth_rate: +$('sGrow').value, anger_gain: +$('sGain').value, research_enabled: $('sResearch').checked ? 1 : 0, topic_enabled: $('sTopic').checked ? 1 : 0, topic_first_sec: +$('sFirst').value, topic_interval_sec: +$('sInt').value, weather_enabled: $('sWeather').checked ? 1 : 0, guard_enabled: $('sGuard').checked ? 1 : 0, particle_level: +$('sPart').value, judge_engine: +$('sJudge').value, tts_primary: +$('sTtsPrimary').value, tts_cpu_speaker: +$('sTtsCpu').value || 0, tts_cloud_model: $('sTtsCloud').value ? $('sTtsCloud').value.split('|')[0] : '', tts_cloud_style: $('sTtsCloud').value ? +$('sTtsCloud').value.split('|')[1] : -1, tts_timeout_ms: +$('sTtsTmo').value || 0 };
   const r = await jsend('POST', '/api/admin/settings', body); const j = await r.json();
   $('sMsg').textContent = r.ok ? '保存しました' : (j.error || '保存できませんでした'); if (r.ok) { applySettings(j.settings); loadSettingsForm(); startGeo(true); }
   setTimeout(() => { $('sMsg').textContent = ''; }, 3000);
